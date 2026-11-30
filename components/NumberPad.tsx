@@ -1,10 +1,10 @@
-import { memo, useCallback, useEffect, useRef } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Platform,
   StyleSheet,
   Text,
   View,
-  type ViewInstance,
+  type GestureResponderEvent,
   type ViewStyle,
 } from 'react-native';
 
@@ -55,9 +55,6 @@ const BOTTOM_ROW = (opts: {
   'backspace',
 ];
 
-const KEY_REST_BG = colors.chip;
-const KEY_PRESSED_BG = '#D8DEE6';
-
 function labelFor(id: KeyId): string {
   if (id === 'minus') return '−';
   if (id === 'slash') return '/';
@@ -79,7 +76,7 @@ function a11yFor(id: KeyId): string {
  * - Fire on touch *start* (same immediacy as onPressIn; not delayed onPress).
  * - Use View onTouch* — not Pressable. Pressable’s Pressability claims the
  *   responder and holding one key locks out other keys / overlapping taps.
- * - Press visuals via setNativeProps (no React setState per key, no scale).
+ * - Press visuals via per-key React state (no scale).
  *
  * Web keeps pointer/touch-start listeners (already feels snappy there).
  */
@@ -165,6 +162,11 @@ function NativePad({
   );
 }
 
+type KeyTouchEvent = GestureResponderEvent['nativeEvent'] & {
+  // Fabric sends targetTouches but RN's NativeTouchEvent type omits it.
+  targetTouches?: readonly { identifier: number }[];
+};
+
 const NativeKey = memo(function NativeKey({
   id,
   onActivate,
@@ -172,60 +174,42 @@ const NativeKey = memo(function NativeKey({
   id: KeyId;
   onActivate: (key: KeyId) => void;
 }) {
-  const visualRef = useRef<ViewInstance>(null);
-  // Per-finger ids on this key only — holding one key must not block siblings.
-  const activeTouches = useRef<Set<number>>(new Set());
+  // React state, not setNativeProps: on Fabric a React commit elsewhere (every
+  // digit) re-commits this key's React props and erases setNativeProps styles.
+  const [pressed, setPressed] = useState(false);
 
-  const paintPressed = (pressed: boolean) => {
-    visualRef.current?.setNativeProps({
-      style: {
-        backgroundColor: pressed ? KEY_PRESSED_BG : KEY_REST_BG,
-        // Opacity-only flash — avoid transform/scale layout work on the hot path.
-        opacity: pressed ? 0.92 : 1,
-      },
-    });
+  // Derived from native targetTouches on every event (no per-key touch-id memory),
+  // so a missed end can't leave a stale id that later swallows taps — iOS reuses
+  // the same small touch id for consecutive single-finger taps.
+  const endTouches = (e: GestureResponderEvent) => {
+    const { changedTouches, targetTouches } = e.nativeEvent as KeyTouchEvent;
+    const ending = new Set(changedTouches.map((t) => t.identifier));
+    setPressed(!!targetTouches?.some((t) => !ending.has(t.identifier)));
   };
 
   return (
     <View
-      ref={visualRef}
-      // Keep a real host view on Android so setNativeProps always hits this node.
-      collapsable={false}
       accessible
       accessibilityRole="button"
       accessibilityLabel={a11yFor(id)}
-      style={[styles.keyHit, styles.key]}
+      style={[styles.keyHit, styles.key, pressed && styles.keyPressed]}
       onTouchStart={(e) => {
-        // Fire on finger-down (onPressIn timing) without claiming the RN responder,
-        // so overlapping / multi-key presses still reach other keys.
-        // changedTouches is shared by every key hit in the same native touch batch;
-        // only touches also in targetTouches landed on this key. Fabric sends
-        // targetTouches but RN's NativeTouchEvent type omits it.
-        const { changedTouches, targetTouches } = e.nativeEvent as typeof e.nativeEvent & {
-          targetTouches?: readonly { identifier: number }[];
-        };
+        // Fire on finger-down without claiming the RN responder, so held and
+        // overlapping presses still reach other keys. changedTouches is shared by
+        // every key hit in the same native batch; only touches also in
+        // targetTouches landed on this key.
+        const { changedTouches, targetTouches } = e.nativeEvent as KeyTouchEvent;
         const mine = targetTouches && new Set(targetTouches.map((t) => t.identifier));
+        let fired = false;
         for (const touch of changedTouches) {
-          const tid = touch.identifier;
-          if (mine && !mine.has(tid)) continue;
-          if (activeTouches.current.has(tid)) continue;
-          activeTouches.current.add(tid);
-          paintPressed(true);
+          if (mine && !mine.has(touch.identifier)) continue;
+          fired = true;
           onActivate(id);
         }
+        if (fired) setPressed(true);
       }}
-      onTouchEnd={(e) => {
-        for (const t of e.nativeEvent.changedTouches) {
-          activeTouches.current.delete(t.identifier);
-        }
-        if (activeTouches.current.size === 0) paintPressed(false);
-      }}
-      onTouchCancel={(e) => {
-        for (const t of e.nativeEvent.changedTouches) {
-          activeTouches.current.delete(t.identifier);
-        }
-        if (activeTouches.current.size === 0) paintPressed(false);
-      }}
+      onTouchEnd={endTouches}
+      onTouchCancel={endTouches}
     >
       <Text style={styles.keyText} pointerEvents="none">
         {labelFor(id)}
@@ -402,6 +386,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   } satisfies ViewStyle,
+  keyPressed: {
+    backgroundColor: '#D8DEE6',
+    opacity: 0.92,
+  },
   mutedKey: {
     flex: 1,
     backgroundColor: 'transparent',
